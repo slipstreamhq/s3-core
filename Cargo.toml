@@ -12,7 +12,7 @@ keywords     = ["s3", "object-store", "aws", "sans-io", "sigv4"]
 categories   = ["asynchronous", "network-programming", "web-programming::http-client"]
 
 [dependencies]
-cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth", branch = "main" }
+cloud-auth-sigv4 = "0.1.0"
 http             = "1"
 sha2             = "0.10"
 zeroize          = "1"
