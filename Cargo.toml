@@ -1,0 +1,21 @@
+[package]
+name         = "s3-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/s3-core"
+readme       = "README.md"
+description  = "Pure-Rust, runtime-agnostic #![forbid(unsafe_code)] S3 & cloud object-store core: ObjectStore trait, AWS Smithy-verified restXml codec, SigV4 request/presign builder, multipart uploads, batch DeleteObjects, and !Send-friendly async S3Client."
+keywords     = ["s3", "object-store", "aws", "sans-io", "sigv4"]
+categories   = ["asynchronous", "network-programming", "web-programming::http-client"]
+
+[dependencies]
+cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth", branch = "main" }
+http             = "1"
+sha2             = "0.10"
+zeroize          = "1"
+
+[dev-dependencies]
+futures-lite = "2"
