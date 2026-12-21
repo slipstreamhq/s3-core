@@ -1,7 +1,13 @@
 //! Zero-dependency AWS Smithy-verified S3 `restXml` codec, error classifier,
 //! sans-IO multipart upload state machine, and batch `DeleteObjects` codec.
 
-use std::collections::BTreeMap;
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use cloud_auth_sigv4::percent_decode;
 use sha2::{Digest, Sha256};
@@ -291,9 +297,9 @@ pub fn map_error_response(status: u16, key: &str, body: &[u8]) -> ObjectStoreErr
             key: key.to_owned(),
             detail: snippet,
         },
-        416 => {
-            ObjectStoreError::InvalidConfig(format!("S3 HTTP 416 range error for `{key}`: {snippet}"))
-        }
+        416 => ObjectStoreError::InvalidConfig(format!(
+            "S3 HTTP 416 range error for `{key}`: {snippet}"
+        )),
         code if is_transient_http_status(code) => {
             ObjectStoreError::Transient(format!("S3 HTTP {code} for `{key}`: {snippet}"))
         }
@@ -606,10 +612,7 @@ fn find_open_tag_end(xml: &str, tag: &str) -> Option<(usize, usize, bool)> {
         let tag_start = search_from + rel;
         let after_name = tag_start + needle.len();
         let next_byte = xml.as_bytes().get(after_name).copied();
-        let valid_boundary = matches!(
-            next_byte,
-            Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-        );
+        let valid_boundary = matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
         if valid_boundary {
             let gt_rel = xml[after_name..].find('>')?;
             let gt_pos = after_name + gt_rel;

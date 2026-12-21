@@ -14,12 +14,11 @@ use std::{
 };
 
 use futures_lite::future::block_on;
-use http::Method;
 use s3_core::{
-    ByteRange, CompletedPart, FaultInjectingObjectStore, InMemoryObjectStore,
+    ByteRange, CompletedPart, FaultInjectingObjectStore, HttpMethod, InMemoryObjectStore,
     MAX_PRESIGN_EXPIRES_SECS, MultipartUploadState, ObjectStore, ObjectStoreError, ParsedEndpoint,
-    PutCondition, ResolvedS3Credentials, S3Client, S3Clock, S3CoreConfig, S3ErrorXml,
-    S3HttpClient, S3HttpRequest, S3HttpResponse, S3RequestSigner, S3TokenRefresher,
+    PutCondition, ResolvedS3Credentials, S3Client, S3Clock, S3CoreConfig, S3ErrorXml, S3HttpClient,
+    S3HttpRequest, S3HttpResponse, S3RequestSigner, S3TokenRefresher,
     build_complete_multipart_upload_xml, build_delete_objects_xml, content_sha256_base64, crc32c,
     parse_complete_multipart_upload_xml, parse_delete_objects_xml,
     parse_initiate_multipart_upload_xml, parse_list_objects_v2_xml, parse_s3_error_xml,
@@ -34,6 +33,10 @@ struct MockClock {
 impl S3Clock for MockClock {
     async fn sleep(&self, duration: Duration) {
         self.sleeps.borrow_mut().push(duration);
+    }
+
+    fn unix_now_secs(&self) -> u64 {
+        1_765_713_600
     }
 }
 
@@ -148,7 +151,7 @@ fn smithy_s3_addressing_uri_escaping_and_dot_segment_preservation() {
 
     let r1 = vhost
         .build_signed_request_at(
-            &Method::GET,
+            HttpMethod::GET,
             None,
             &[("list-type", "2")],
             &[],
@@ -156,11 +159,14 @@ fn smithy_s3_addressing_uri_escaping_and_dot_segment_preservation() {
             "20150830T123600Z",
         )
         .unwrap();
-    assert_eq!(r1.url, "http://mybucket.s3.us-west-2.amazonaws.com/?list-type=2");
+    assert_eq!(
+        r1.url,
+        "http://mybucket.s3.us-west-2.amazonaws.com/?list-type=2"
+    );
 
     let r2 = path
         .build_signed_request_at(
-            &Method::GET,
+            HttpMethod::GET,
             None,
             &[("list-type", "2")],
             &[],
@@ -168,11 +174,14 @@ fn smithy_s3_addressing_uri_escaping_and_dot_segment_preservation() {
             "20150830T123600Z",
         )
         .unwrap();
-    assert_eq!(r2.url, "http://s3.us-west-2.amazonaws.com/mybucket?list-type=2");
+    assert_eq!(
+        r2.url,
+        "http://s3.us-west-2.amazonaws.com/mybucket?list-type=2"
+    );
 
     let r_dot = vhost
         .build_signed_request_at(
-            &Method::PUT,
+            HttpMethod::PUT,
             Some("a/.././my key.txt"),
             &[],
             &[],
@@ -202,13 +211,13 @@ fn presigned_urls_enforce_bounds_and_preserve_dot_segments() {
 
     assert!(
         signer
-            .presign_url_at(&Method::GET, "k", 0, &[], "20261214T120000Z")
+            .presign_url_at(HttpMethod::GET, "k", 0, &[], "20261214T120000Z")
             .is_err()
     );
     assert!(
         signer
             .presign_url_at(
-                &Method::GET,
+                HttpMethod::GET,
                 "k",
                 MAX_PRESIGN_EXPIRES_SECS + 1,
                 &[],
@@ -219,14 +228,17 @@ fn presigned_urls_enforce_bounds_and_preserve_dot_segments() {
 
     let p = signer
         .presign_url_at(
-            &Method::GET,
+            HttpMethod::GET,
             "dir/../file name.bin",
             300,
             &[],
             "20261214T120000Z",
         )
         .unwrap();
-    assert!(p.url.starts_with("https://archive.s3.us-east-1.amazonaws.com/dir/../file%20name.bin?"));
+    assert!(
+        p.url
+            .starts_with("https://archive.s3.us-east-1.amazonaws.com/dir/../file%20name.bin?")
+    );
     assert!(p.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     assert!(p.url.contains("X-Amz-Expires=300"));
     assert!(p.url.contains("X-Amz-Security-Token=sts-tok-123"));
@@ -315,7 +327,9 @@ fn multipart_upload_state_machine_and_end_to_end_client() {
     let mut hdr2 = BTreeMap::new();
     hdr2.insert(String::from("etag"), String::from("\"p2\""));
     let mock_http = MockHttp::new(vec![
-        ok_xml("<InitiateMultipartUploadResult><UploadId>u-42</UploadId></InitiateMultipartUploadResult>"),
+        ok_xml(
+            "<InitiateMultipartUploadResult><UploadId>u-42</UploadId></InitiateMultipartUploadResult>",
+        ),
         Ok(S3HttpResponse {
             status: 200,
             headers: hdr1,
@@ -326,7 +340,9 @@ fn multipart_upload_state_machine_and_end_to_end_client() {
             headers: hdr2,
             body: Vec::new(),
         }),
-        ok_xml("<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>big/obj</Key><ETag>\"final-2\"</ETag></CompleteMultipartUploadResult>"),
+        ok_xml(
+            "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>big/obj</Key><ETag>\"final-2\"</ETag></CompleteMultipartUploadResult>",
+        ),
     ]);
     let client = S3Client::new(
         S3CoreConfig::new("http://127.0.0.1:9000", "b", "ak", "sk"),
@@ -336,7 +352,10 @@ fn multipart_upload_state_machine_and_end_to_end_client() {
     .unwrap();
 
     block_on(async {
-        let mut upload = client.create_multipart_upload("big/obj", &[]).await.unwrap();
+        let mut upload = client
+            .create_multipart_upload("big/obj", &[])
+            .await
+            .unwrap();
         assert_eq!(upload.upload_id(), "u-42");
         client
             .upload_part(&mut upload, 1, b"part-one".to_vec())
@@ -405,8 +424,7 @@ fn retry_backoff_and_reactive_expired_token_refresh() {
         "b",
         Arc::new(move || {
             let epoch = refreshes_for_provider.load(Ordering::SeqCst);
-            Ok(ResolvedS3Credentials::new("ak", "sk")
-                .with_session_token(format!("tok-v{epoch}")))
+            Ok(ResolvedS3Credentials::new("ak", "sk").with_session_token(format!("tok-v{epoch}")))
         }),
     )
     .with_max_retries(2)
@@ -477,7 +495,9 @@ fn in_memory_and_fault_injecting_store_cas_and_ranges() {
 
     block_on(async {
         assert!(matches!(
-            fault.put("k", b"v1".to_vec(), PutCondition::IfNotExists).await,
+            fault
+                .put("k", b"v1".to_vec(), PutCondition::IfNotExists)
+                .await,
             Err(ObjectStoreError::Transient(_))
         ));
         let m1 = fault
@@ -485,7 +505,9 @@ fn in_memory_and_fault_injecting_store_cas_and_ranges() {
             .await
             .unwrap();
         assert!(matches!(
-            fault.put("k", b"v2".to_vec(), PutCondition::IfNotExists).await,
+            fault
+                .put("k", b"v2".to_vec(), PutCondition::IfNotExists)
+                .await,
             Err(ObjectStoreError::PreconditionFailed { .. })
         ));
         let m2 = fault
@@ -527,4 +549,22 @@ fn hostile_xml_fuzz_is_panic_free() {
             let _ = parse_delete_objects_xml(s);
         }
     }
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn http_method_conversions_roundtrip_and_reject_unsupported() {
+    for m in [
+        HttpMethod::GET,
+        HttpMethod::PUT,
+        HttpMethod::POST,
+        HttpMethod::HEAD,
+        HttpMethod::DELETE,
+    ] {
+        let std_m: http::Method = m.into();
+        assert_eq!(std_m.as_str(), m.as_str());
+        assert_eq!(HttpMethod::try_from(&std_m).unwrap(), m);
+        assert_eq!(HttpMethod::try_from(std_m).unwrap(), m);
+    }
+    assert!(HttpMethod::try_from(http::Method::PATCH).is_err());
 }

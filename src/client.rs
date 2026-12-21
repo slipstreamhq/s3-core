@@ -3,14 +3,24 @@
 //! `CreateBucket`, multipart uploads, batch `DeleteObjects`, bounded transient retries,
 //! and reactive `ExpiredToken` credential refresh.
 
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{fmt, future::Future, time::Duration};
-use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg(feature = "std")]
+use cloud_auth_sigv4::utc_sigv4_timestamps;
 use cloud_auth_sigv4::{
     SigV4Credentials, SigV4Params, SigV4Request, canonicalize_header_value, sign_headers,
-    sign_query, uri_encode_component, uri_encode_path, utc_sigv4_timestamps,
+    sign_query, unix_secs_to_amz_date, uri_encode_component, uri_encode_path,
 };
-use http::Method;
 use zeroize::Zeroize as _;
 
 use crate::{
@@ -407,6 +417,98 @@ impl S3CoreConfig {
     }
 }
 
+/// HTTP method used in S3 requests and presigned URLs.
+///
+/// Pure `#![no_std]` enum avoiding a hard dependency on the `std`-only `http`
+/// crate. Enable the optional `http` (or default `std`) feature for lossless
+/// conversions to and from `http::Method`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    /// HTTP `GET`.
+    Get,
+    /// HTTP `PUT`.
+    Put,
+    /// HTTP `POST`.
+    Post,
+    /// HTTP `HEAD`.
+    Head,
+    /// HTTP `DELETE`.
+    Delete,
+}
+
+impl HttpMethod {
+    /// Uppercase alias for [`Self::Get`].
+    pub const GET: Self = Self::Get;
+    /// Uppercase alias for [`Self::Put`].
+    pub const PUT: Self = Self::Put;
+    /// Uppercase alias for [`Self::Post`].
+    pub const POST: Self = Self::Post;
+    /// Uppercase alias for [`Self::Head`].
+    pub const HEAD: Self = Self::Head;
+    /// Uppercase alias for [`Self::Delete`].
+    pub const DELETE: Self = Self::Delete;
+
+    /// Returns the uppercase RFC 9110 HTTP method token.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Put => "PUT",
+            Self::Post => "POST",
+            Self::Head => "HEAD",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+impl fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "http")]
+impl From<HttpMethod> for http::Method {
+    #[inline]
+    fn from(method: HttpMethod) -> Self {
+        match method {
+            HttpMethod::Get => Self::GET,
+            HttpMethod::Put => Self::PUT,
+            HttpMethod::Post => Self::POST,
+            HttpMethod::Head => Self::HEAD,
+            HttpMethod::Delete => Self::DELETE,
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl TryFrom<&http::Method> for HttpMethod {
+    type Error = ObjectStoreError;
+
+    fn try_from(method: &http::Method) -> Result<Self, Self::Error> {
+        match *method {
+            http::Method::GET => Ok(Self::Get),
+            http::Method::PUT => Ok(Self::Put),
+            http::Method::POST => Ok(Self::Post),
+            http::Method::HEAD => Ok(Self::Head),
+            http::Method::DELETE => Ok(Self::Delete),
+            _ => Err(ObjectStoreError::InvalidConfig(format!(
+                "unsupported S3 HTTP method `{method}`"
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl TryFrom<http::Method> for HttpMethod {
+    type Error = ObjectStoreError;
+
+    fn try_from(method: http::Method) -> Result<Self, Self::Error> {
+        Self::try_from(&method)
+    }
+}
+
 /// Outbound SigV4-signed HTTP request handed to [`S3HttpClient::send`].
 ///
 /// Redacts header values in [`fmt::Debug`] so SigV4 signatures and temporary
@@ -414,7 +516,7 @@ impl S3CoreConfig {
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3HttpRequest {
     /// HTTP method (`GET`, `PUT`, `POST`, `HEAD`, `DELETE`).
-    pub method: Method,
+    pub method: HttpMethod,
     /// Fully encoded target URL preserving S3 dot segments verbatim.
     pub url: String,
     /// Signed HTTP headers `(lowercase_name, value)`.
@@ -458,11 +560,11 @@ pub struct S3HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Presigned S3 URL produced by [`S3RequestSigner::presign_url`] / [`S3Client::presign_url`].
+/// Presigned S3 URL produced by [`S3RequestSigner::presign_url_at`] / [`S3Client::presign_url`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct PresignedUrl {
     /// HTTP method authorized by this presigned URL.
-    pub method: Method,
+    pub method: HttpMethod,
     /// Complete SigV4 query-authenticated URL.
     pub url: String,
     /// Validity duration from the signing timestamp.
@@ -501,10 +603,27 @@ pub trait S3HttpClient: fmt::Debug + 'static {
     ) -> impl Future<Output = Result<S3HttpResponse, ObjectStoreError>>;
 }
 
-/// Minimal `!Send`-friendly async sleep seam used for exponential retry backoff.
+/// Minimal `!Send`-friendly async sleep and UTC wall-clock seam used for
+/// SigV4 request signing and exponential retry backoff.
 pub trait S3Clock: fmt::Debug + 'static {
     /// Suspends for `duration`.
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()>;
+
+    /// Returns the current UTC wall-clock time as seconds since `1970-01-01T00:00:00Z`.
+    ///
+    /// Under the default `std` feature, defaults to [`std::time::SystemTime::now`].
+    /// Under `#![no_std]`, callers must provide a calibrated UTC clock for SigV4 signing.
+    #[cfg(feature = "std")]
+    fn unix_now_secs(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    /// Returns the current UTC wall-clock time as seconds since `1970-01-01T00:00:00Z`.
+    #[cfg(not(feature = "std"))]
+    fn unix_now_secs(&self) -> u64;
 }
 
 /// Optional reactive credential refresh hook invoked once per operation when S3 responds
@@ -573,9 +692,10 @@ impl S3RequestSigner {
     }
 
     /// Builds a SigV4-signed [`S3HttpRequest`] using the current UTC wall clock.
+    #[cfg(feature = "std")]
     pub fn build_signed_request(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: Option<&str>,
         query: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
@@ -585,11 +705,25 @@ impl S3RequestSigner {
         self.build_signed_request_at(method, key, query, extra_headers, body, &amz_date)
     }
 
+    /// Builds a SigV4-signed [`S3HttpRequest`] at the given UTC Unix timestamp in seconds.
+    pub fn build_signed_request_at_unix(
+        &self,
+        method: HttpMethod,
+        key: Option<&str>,
+        query: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        unix_secs: u64,
+    ) -> Result<S3HttpRequest, ObjectStoreError> {
+        let (_, amz_date) = unix_secs_to_amz_date(unix_secs);
+        self.build_signed_request_at(method, key, query, extra_headers, body, &amz_date)
+    }
+
     /// Builds a SigV4-signed [`S3HttpRequest`] using an explicit `amz_date` (`YYYYMMDDTHHMMSSZ`),
     /// ideal for deterministic protocol verification.
     pub fn build_signed_request_at(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: Option<&str>,
         query: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
@@ -656,7 +790,7 @@ impl S3RequestSigner {
         req_headers.push((String::from("authorization"), signed.authorization_header));
 
         Ok(S3HttpRequest {
-            method: method.clone(),
+            method,
             url: full_url,
             headers: req_headers,
             body: body.to_vec(),
@@ -666,9 +800,10 @@ impl S3RequestSigner {
     }
 
     /// Generates a SigV4 query-authenticated presigned URL valid for `expires_secs` (`1..=604_800`).
+    #[cfg(feature = "std")]
     pub fn presign_url(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: &str,
         expires_secs: u64,
         extra_headers: &[(&str, &str)],
@@ -677,10 +812,23 @@ impl S3RequestSigner {
         self.presign_url_at(method, key, expires_secs, extra_headers, &amz_date)
     }
 
+    /// Generates a SigV4 query-authenticated presigned URL at the given UTC Unix timestamp.
+    pub fn presign_url_at_unix(
+        &self,
+        method: HttpMethod,
+        key: &str,
+        expires_secs: u64,
+        extra_headers: &[(&str, &str)],
+        unix_secs: u64,
+    ) -> Result<PresignedUrl, ObjectStoreError> {
+        let (_, amz_date) = unix_secs_to_amz_date(unix_secs);
+        self.presign_url_at(method, key, expires_secs, extra_headers, &amz_date)
+    }
+
     /// Generates a deterministic SigV4 query-authenticated presigned URL at explicit `amz_date`.
     pub fn presign_url_at(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: &str,
         expires_secs: u64,
         extra_headers: &[(&str, &str)],
@@ -735,7 +883,7 @@ impl S3RequestSigner {
             self.endpoint.scheme, signed.canonical_uri, signed.signed_query
         );
         Ok(PresignedUrl {
-            method: method.clone(),
+            method,
             url,
             expires_in: Duration::from_secs(expires_secs),
             signed_headers: caller_headers,
@@ -743,32 +891,44 @@ impl S3RequestSigner {
     }
 
     /// Convenience helper generating a presigned `GET` download URL.
-    pub fn presign_get(&self, key: &str, expires_secs: u64) -> Result<PresignedUrl, ObjectStoreError> {
-        self.presign_url(&Method::GET, key, expires_secs, &[])
+    #[cfg(feature = "std")]
+    pub fn presign_get(
+        &self,
+        key: &str,
+        expires_secs: u64,
+    ) -> Result<PresignedUrl, ObjectStoreError> {
+        self.presign_url(HttpMethod::GET, key, expires_secs, &[])
     }
 
     /// Convenience helper generating a presigned `PUT` upload URL.
+    #[cfg(feature = "std")]
     pub fn presign_put(
         &self,
         key: &str,
         expires_secs: u64,
         extra_headers: &[(&str, &str)],
     ) -> Result<PresignedUrl, ObjectStoreError> {
-        self.presign_url(&Method::PUT, key, expires_secs, extra_headers)
+        self.presign_url(HttpMethod::PUT, key, expires_secs, extra_headers)
     }
 
     /// Convenience helper generating a presigned `HEAD` URL.
-    pub fn presign_head(&self, key: &str, expires_secs: u64) -> Result<PresignedUrl, ObjectStoreError> {
-        self.presign_url(&Method::HEAD, key, expires_secs, &[])
+    #[cfg(feature = "std")]
+    pub fn presign_head(
+        &self,
+        key: &str,
+        expires_secs: u64,
+    ) -> Result<PresignedUrl, ObjectStoreError> {
+        self.presign_url(HttpMethod::HEAD, key, expires_secs, &[])
     }
 
     /// Convenience helper generating a presigned `DELETE` URL.
+    #[cfg(feature = "std")]
     pub fn presign_delete(
         &self,
         key: &str,
         expires_secs: u64,
     ) -> Result<PresignedUrl, ObjectStoreError> {
-        self.presign_url(&Method::DELETE, key, expires_secs, &[])
+        self.presign_url(HttpMethod::DELETE, key, expires_secs, &[])
     }
 }
 
@@ -842,23 +1002,29 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         &self.refresher
     }
 
-    /// Builds a SigV4-signed [`S3HttpRequest`] without executing it.
+    /// Builds a SigV4-signed [`S3HttpRequest`] using this client's [`S3Clock`].
     pub fn build_signed_request(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: Option<&str>,
         query: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<S3HttpRequest, ObjectStoreError> {
-        self.signer
-            .build_signed_request(method, key, query, extra_headers, body)
+        self.signer.build_signed_request_at_unix(
+            method,
+            key,
+            query,
+            extra_headers,
+            body,
+            self.clock.unix_now_secs(),
+        )
     }
 
     /// Builds a deterministic SigV4-signed [`S3HttpRequest`] at explicit `amz_date`.
     pub fn build_signed_request_at(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: Option<&str>,
         query: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
@@ -869,22 +1035,27 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
             .build_signed_request_at(method, key, query, extra_headers, body, amz_date)
     }
 
-    /// Generates a SigV4 presigned URL for `method` and `key`.
+    /// Generates a SigV4 presigned URL for `method` and `key` using this client's [`S3Clock`].
     pub fn presign_url(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: &str,
         expires_secs: u64,
         extra_headers: &[(&str, &str)],
     ) -> Result<PresignedUrl, ObjectStoreError> {
-        self.signer
-            .presign_url(method, key, expires_secs, extra_headers)
+        self.signer.presign_url_at_unix(
+            method,
+            key,
+            expires_secs,
+            extra_headers,
+            self.clock.unix_now_secs(),
+        )
     }
 
     /// Generates a deterministic SigV4 presigned URL at explicit `amz_date`.
     pub fn presign_url_at(
         &self,
-        method: &Method,
+        method: HttpMethod,
         key: &str,
         expires_secs: u64,
         extra_headers: &[(&str, &str)],
@@ -907,7 +1078,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
             };
 
         let resp = self
-            .execute_with_retries(Method::PUT, None, &[], &extra_headers, &body, true)
+            .execute_with_retries(HttpMethod::PUT, None, &[], &extra_headers, &body, true)
             .await?;
         match resp.status {
             200 | 201 | 204 => {
@@ -952,7 +1123,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         validate_object_key(key)?;
         let resp = self
             .execute_with_retries(
-                Method::POST,
+                HttpMethod::POST,
                 Some(key),
                 &[("uploads", "")],
                 extra_headers,
@@ -999,7 +1170,14 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
             ("uploadId", state.upload_id()),
         ];
         let resp = self
-            .execute_with_retries(Method::PUT, Some(state.key()), &query, &[], &bytes, true)
+            .execute_with_retries(
+                HttpMethod::PUT,
+                Some(state.key()),
+                &query,
+                &[],
+                &bytes,
+                true,
+            )
             .await?;
         match resp.status {
             200 | 201 | 204 => {
@@ -1028,7 +1206,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         let query = [("uploadId", state.upload_id())];
         let resp = self
             .execute_with_retries(
-                Method::POST,
+                HttpMethod::POST,
                 Some(state.key()),
                 &query,
                 &[("content-type", "application/xml")],
@@ -1065,7 +1243,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         let query = [("uploadId", upload_id)];
         let resp = self
             .execute_with_retries(
-                Method::POST,
+                HttpMethod::POST,
                 Some(key),
                 &query,
                 &[("content-type", "application/xml")],
@@ -1096,7 +1274,14 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
     ) -> Result<(), ObjectStoreError> {
         let query = [("uploadId", state.upload_id())];
         let resp = self
-            .execute_with_retries(Method::DELETE, Some(state.key()), &query, &[], &[], true)
+            .execute_with_retries(
+                HttpMethod::DELETE,
+                Some(state.key()),
+                &query,
+                &[],
+                &[],
+                true,
+            )
             .await?;
         match resp.status {
             200 | 202 | 204 | 404 => {
@@ -1127,7 +1312,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         ];
         let resp = self
             .execute_with_retries(
-                Method::POST,
+                HttpMethod::POST,
                 None,
                 &[("delete", "")],
                 &extra_headers,
@@ -1166,7 +1351,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
 
     async fn execute_with_retries(
         &self,
-        method: Method,
+        method: HttpMethod,
         key: Option<&str>,
         query: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
@@ -1179,9 +1364,14 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> S3Client<H, C, R> {
         let mut attempt = 0usize;
 
         while attempt < max_attempts {
-            let req =
-                self.signer
-                    .build_signed_request(&method, key, query, extra_headers, body)?;
+            let req = self.signer.build_signed_request_at_unix(
+                method,
+                key,
+                query,
+                extra_headers,
+                body,
+                self.clock.unix_now_secs(),
+            )?;
             match self.http.send(req).await {
                 Ok(resp) => {
                     if !refreshed_expired_token
@@ -1262,7 +1452,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
                 .unwrap_or_default();
 
             let resp = self
-                .execute_with_retries(Method::PUT, Some(&key_owned), &[], &extra, &bytes, true)
+                .execute_with_retries(HttpMethod::PUT, Some(&key_owned), &[], &extra, &bytes, true)
                 .await?;
             match resp.status {
                 200 | 201 | 204 => {
@@ -1290,7 +1480,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
         Box::pin(async move {
             validate_object_key(&key_owned)?;
             let resp = self
-                .execute_with_retries(Method::GET, Some(&key_owned), &[], &[], &[], false)
+                .execute_with_retries(HttpMethod::GET, Some(&key_owned), &[], &[], &[], false)
                 .await?;
             match resp.status {
                 200 => {
@@ -1323,7 +1513,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
             let range_hdr = range.to_http_header();
             let resp = self
                 .execute_with_retries(
-                    Method::GET,
+                    HttpMethod::GET,
                     Some(&key_owned),
                     &[],
                     &[("range", range_hdr.as_str())],
@@ -1363,7 +1553,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
         Box::pin(async move {
             validate_object_key(&key_owned)?;
             let resp = self
-                .execute_with_retries(Method::HEAD, Some(&key_owned), &[], &[], &[], false)
+                .execute_with_retries(HttpMethod::HEAD, Some(&key_owned), &[], &[], &[], false)
                 .await?;
             match resp.status {
                 200 => {
@@ -1393,7 +1583,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
         Box::pin(async move {
             validate_object_key(&key_owned)?;
             let resp = self
-                .execute_with_retries(Method::DELETE, Some(&key_owned), &[], &[], &[], true)
+                .execute_with_retries(HttpMethod::DELETE, Some(&key_owned), &[], &[], &[], true)
                 .await?;
             match resp.status {
                 200 | 202 | 204 => {
@@ -1425,7 +1615,7 @@ impl<H: S3HttpClient, C: S3Clock, R: S3TokenRefresher> ObjectStore for S3Client<
                 }
 
                 let resp = self
-                    .execute_with_retries(Method::GET, None, &query, &[], &[], true)
+                    .execute_with_retries(HttpMethod::GET, None, &query, &[], &[], true)
                     .await?;
                 if resp.status != 200 {
                     return Err(map_error_response(resp.status, &prefix_owned, &resp.body));

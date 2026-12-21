@@ -1,14 +1,20 @@
-//! Pure-Rust, runtime-agnostic, `#![forbid(unsafe_code)]` cloud object-store &
-//! Amazon S3 protocol core.
+//! Pure-Rust, runtime-agnostic, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`
+//! cloud object-store & Amazon S3 protocol core.
 //!
 //! Built on [`cloud_auth_sigv4`] with **`!Send`-friendly** async transport traits so
-//! thread-per-core Glommio `io_uring` adapters (`glommio-object-store`) and multi-threaded
-//! Tokio adapters share 100% of S3 protocol, SigV4 signing, `restXml` parsing, retry,
-//! multipart upload, batch `DeleteObjects`, and presigned-URL logic.
+//! thread-per-core Glommio `io_uring` adapters (`glommio-object-store`), bare-metal
+//! UEFI unikernels (`glommio-metal-net`), and multi-threaded Tokio adapters share
+//! 100% of S3 protocol, SigV4 signing, `restXml` parsing, retry, multipart upload,
+//! batch `DeleteObjects`, and presigned-URL logic.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
+
+extern crate alloc;
+
+use alloc::{format, string::String};
 
 /// Re-export of [`cloud_auth_sigv4`] for AWS Signature Version 4 signing and URI encoding.
 pub mod sigv4 {
@@ -22,9 +28,9 @@ pub mod xml;
 
 pub use crate::{
     client::{
-        DEFAULT_MAX_S3_OBJECT_BYTES, MAX_HTTP_HEADER_BYTES, MAX_PRESIGN_EXPIRES_SECS,
-        NoopTokenRefresher, ParsedEndpoint, PresignedUrl, ResolvedS3Credentials, S3Client,
-        S3Clock, S3CoreConfig, S3CredentialsProvider, S3HttpClient, S3HttpRequest, S3HttpResponse,
+        DEFAULT_MAX_S3_OBJECT_BYTES, HttpMethod, MAX_HTTP_HEADER_BYTES, MAX_PRESIGN_EXPIRES_SECS,
+        NoopTokenRefresher, ParsedEndpoint, PresignedUrl, ResolvedS3Credentials, S3Client, S3Clock,
+        S3CoreConfig, S3CredentialsProvider, S3HttpClient, S3HttpRequest, S3HttpResponse,
         S3RequestSigner, S3TokenRefresher,
     },
     error::ObjectStoreError,

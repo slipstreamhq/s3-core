@@ -1,5 +1,8 @@
 //! Error types for cloud object-store operations and S3 protocol parsing.
 
+use alloc::string::String;
+#[cfg(feature = "std")]
+use alloc::string::ToString as _;
 use core::fmt;
 
 /// Errors produced by object-store backends, conditional-PUT preconditions, or S3 codecs.
@@ -31,7 +34,10 @@ impl fmt::Display for ObjectStoreError {
         match self {
             Self::NotFound(key) => write!(f, "object not found: `{key}`"),
             Self::PreconditionFailed { key, detail } => {
-                write!(f, "conditional PUT precondition failed for `{key}`: {detail}")
+                write!(
+                    f,
+                    "conditional PUT precondition failed for `{key}`: {detail}"
+                )
             }
             Self::CorruptData(msg) => write!(f, "corrupt object-store data: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid object-store config: {msg}"),
@@ -42,8 +48,9 @@ impl fmt::Display for ObjectStoreError {
     }
 }
 
-impl std::error::Error for ObjectStoreError {}
+impl core::error::Error for ObjectStoreError {}
 
+#[cfg(feature = "std")]
 impl From<std::io::Error> for ObjectStoreError {
     fn from(err: std::io::Error) -> Self {
         match err.kind() {

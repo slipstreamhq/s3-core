@@ -2,18 +2,37 @@
 //! (`If-None-Match: *`, `If-Match: "<etag>"`) and `Range` GET support, plus
 //! deterministic [`InMemoryObjectStore`] and [`FaultInjectingObjectStore`] backends.
 
+use alloc::{
+    borrow::ToOwned, boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec,
+};
 use core::{
     fmt,
     future::Future,
     pin::Pin,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+#[cfg(not(feature = "std"))]
+use spin::{Mutex, MutexGuard};
+// Keep `spin` referenced under `std` so unused-dependency checks stay clean
+// while `std` builds use `std::sync::Mutex`.
+#[cfg(feature = "std")]
+use spin as _;
+#[cfg(feature = "std")]
+use std::sync::{Mutex, MutexGuard};
 
 use crate::{crc32c, error::ObjectStoreError, validate_object_key};
+
+#[inline]
+fn lock_inner(mutex: &Mutex<InMemoryInner>) -> MutexGuard<'_, InMemoryInner> {
+    #[cfg(feature = "std")]
+    {
+        mutex.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        mutex.lock()
+    }
+}
 
 /// Boxed `!Send`-friendly future returned by [`ObjectStore`] methods.
 pub type BoxStoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ObjectStoreError>> + 'a>>;
@@ -184,7 +203,7 @@ pub struct InMemoryObjectStore {
 
 impl fmt::Debug for InMemoryObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock_inner(&self.inner);
         f.debug_struct("InMemoryObjectStore")
             .field("object_count", &guard.objects.len())
             .field("stats", &guard.stats)
@@ -200,27 +219,17 @@ impl InMemoryObjectStore {
 
     /// Returns a point-in-time [`StoreStatsSnapshot`] of all operations executed on this store.
     pub fn stats(&self) -> StoreStatsSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
+        lock_inner(&self.inner).stats
     }
 
     /// Resets operation counters to zero without clearing stored objects.
     pub fn reset_stats(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats = StoreStatsSnapshot::default();
+        lock_inner(&self.inner).stats = StoreStatsSnapshot::default();
     }
 
     /// Returns the total number of objects currently stored in memory.
     pub fn object_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .objects
-            .len()
+        lock_inner(&self.inner).objects.len()
     }
 }
 
@@ -234,7 +243,7 @@ impl ObjectStore for InMemoryObjectStore {
         let key_owned = key.to_owned();
         Box::pin(async move {
             validate_object_key(&key_owned)?;
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.puts += 1;
 
             match condition {
@@ -284,7 +293,7 @@ impl ObjectStore for InMemoryObjectStore {
         let key_owned = key.to_owned();
         Box::pin(async move {
             validate_object_key(&key_owned)?;
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.gets += 1;
             let Some((etag, data)) = guard.objects.get(&key_owned).cloned() else {
                 return Err(ObjectStoreError::NotFound(key_owned));
@@ -308,7 +317,7 @@ impl ObjectStore for InMemoryObjectStore {
                     "empty byte range",
                 )));
             }
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.range_gets += 1;
             let Some((_, data)) = guard.objects.get(&key_owned) else {
                 return Err(ObjectStoreError::NotFound(key_owned));
@@ -316,9 +325,8 @@ impl ObjectStore for InMemoryObjectStore {
             let start = usize::try_from(range.start).map_err(|_| {
                 ObjectStoreError::InvalidConfig(String::from("range start overflow"))
             })?;
-            let end = usize::try_from(range.end_exclusive).map_err(|_| {
-                ObjectStoreError::InvalidConfig(String::from("range end overflow"))
-            })?;
+            let end = usize::try_from(range.end_exclusive)
+                .map_err(|_| ObjectStoreError::InvalidConfig(String::from("range end overflow")))?;
             if start >= data.len() || end > data.len() {
                 return Err(ObjectStoreError::InvalidConfig(format!(
                     "range [{start}, {end}) out of bounds for object `{key_owned}` ({} bytes)",
@@ -335,7 +343,7 @@ impl ObjectStore for InMemoryObjectStore {
         let key_owned = key.to_owned();
         Box::pin(async move {
             validate_object_key(&key_owned)?;
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.heads += 1;
             let Some((etag, data)) = guard.objects.get(&key_owned) else {
                 return Err(ObjectStoreError::NotFound(key_owned));
@@ -352,7 +360,7 @@ impl ObjectStore for InMemoryObjectStore {
         let key_owned = key.to_owned();
         Box::pin(async move {
             validate_object_key(&key_owned)?;
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.deletes += 1;
             guard.objects.remove(&key_owned);
             Ok(())
@@ -362,7 +370,7 @@ impl ObjectStore for InMemoryObjectStore {
     fn list_prefix(&self, prefix: &str) -> BoxStoreFuture<'_, Vec<ObjectMeta>> {
         let prefix_owned = prefix.to_owned();
         Box::pin(async move {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_inner(&self.inner);
             guard.stats.lists += 1;
             let out = guard
                 .objects
@@ -393,8 +401,14 @@ impl<S: fmt::Debug> fmt::Debug for FaultInjectingObjectStore<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FaultInjectingObjectStore")
             .field("inner", &self.inner)
-            .field("fail_next_puts", &self.fail_next_puts.load(Ordering::Relaxed))
-            .field("fail_next_gets", &self.fail_next_gets.load(Ordering::Relaxed))
+            .field(
+                "fail_next_puts",
+                &self.fail_next_puts.load(Ordering::Relaxed),
+            )
+            .field(
+                "fail_next_gets",
+                &self.fail_next_gets.load(Ordering::Relaxed),
+            )
             .field(
                 "injected_faults",
                 &self.injected_faults.load(Ordering::Relaxed),
