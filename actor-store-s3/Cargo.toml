@@ -15,7 +15,7 @@ default = ["std"]
 std     = ["actor-core/std", "s3-core/std"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "6d4ce89", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false }
 s3-core    = { path = "..", default-features = false }
 
 [dev-dependencies]

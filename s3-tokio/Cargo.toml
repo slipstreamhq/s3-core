@@ -15,6 +15,6 @@ s3-core = { path = "..", features = ["std"] }
 tokio   = { version = "1", features = ["io-util", "net", "time"] }
 
 [dev-dependencies]
-actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "6d4ce89", features = ["std"] }
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", features = ["std"] }
 actor-store-s3 = { path = "../actor-store-s3", features = ["std"] }
 tokio          = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
