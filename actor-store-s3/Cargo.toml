@@ -1,0 +1,22 @@
+[package]
+name         = "actor-store-s3"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/s3-core"
+description  = "Pure #![no_std] + alloc, #![forbid(unsafe_code)] runtime-agnostic S3 ObjectStore persistence backends (StateStore, EventJournal, SnapshotStore, ProjectionOffsetStore, ReminderStore) for actor-core over s3-core."
+keywords     = ["actors", "s3", "object-store", "persistence", "no-std"]
+categories   = ["asynchronous", "concurrency", "database", "no-std"]
+
+[features]
+default = ["std"]
+std     = ["actor-core/std", "s3-core/std"]
+
+[dependencies]
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "6d4ce89", default-features = false }
+s3-core    = { path = "..", default-features = false }
+
+[dev-dependencies]
+futures-lite = "2"

@@ -1,0 +1,20 @@
+[package]
+name         = "s3-tokio"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/s3-core"
+description  = "Tokio HTTP/1.1 transport & clock adapter for s3-core::S3Client enabling Tokio apps and actors-tokio to share actor-store-s3 buckets identically with Glommio and bare-metal UEFI."
+keywords     = ["s3", "tokio", "object-store", "aws"]
+categories   = ["asynchronous", "network-programming", "web-programming::http-client"]
+
+[dependencies]
+s3-core = { path = "..", features = ["std"] }
+tokio   = { version = "1", features = ["io-util", "net", "time"] }
+
+[dev-dependencies]
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "6d4ce89", features = ["std"] }
+actor-store-s3 = { path = "../actor-store-s3", features = ["std"] }
+tokio          = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

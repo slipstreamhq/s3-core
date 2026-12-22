@@ -1,3 +1,7 @@
+[workspace]
+resolver = "3"
+members  = [".", "actor-store-s3", "s3-tokio"]
+
 [package]
 name         = "s3-core"
 version      = "0.2.0"
