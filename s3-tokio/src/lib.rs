@@ -10,10 +10,11 @@
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
 
-use std::{collections::BTreeMap, fmt, fmt::Write as _, time::Duration};
+use std::{fmt, time::Duration};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
 
+use http1_core::{Http1Error, Http1ResponseDecoder, ParsedUrl, encode_request_head};
 #[cfg(feature = "cloud-auth")]
 pub use s3_core::cloud_auth::{
     AuthClock, AuthHttpClient, AuthHttpRequest, AuthHttpResponse, AwsAuthConfig, AwsCredentials,
@@ -29,8 +30,6 @@ use tokio::{
     net::TcpStream,
     time,
 };
-
-const MAX_INTERIM_RESPONSES: usize = 4;
 
 /// Tokio [`S3Clock`] using [`tokio::time::sleep`] and [`std::time::SystemTime`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -140,270 +139,33 @@ fn default_webpki_tls_connector() -> Result<tokio_rustls::TlsConnector, ObjectSt
     Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
 }
 
-struct ParsedHttpUrl {
-    is_https: bool,
-    host: String,
-    port: u16,
-    authority: String,
-    target: String,
-}
-
-fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, ObjectStoreError> {
-    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
-        return Err(ObjectStoreError::InvalidConfig(format!(
-            "invalid URL `{url}`: contains whitespace, control bytes, or fragment"
-        )));
-    }
-    let (is_https, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, 443u16, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, 80u16, r)
-    } else {
-        return Err(ObjectStoreError::InvalidConfig(format!(
-            "TokioS3HttpClient requires http:// or https:// endpoint (got `{url}`)"
-        )));
-    };
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let tail = &rest[authority_end..];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(ObjectStoreError::InvalidConfig(format!(
-            "missing or invalid host authority in URL `{url}`"
-        )));
-    }
-    let (host, port) = if authority.starts_with('[') {
-        let close = authority.find(']').ok_or_else(|| {
-            ObjectStoreError::InvalidConfig(format!("invalid IPv6 host in `{url}`"))
-        })?;
-        let h = &authority[1..close];
-        let after = &authority[close + 1..];
-        let p = if let Some(ps) = after.strip_prefix(':') {
-            ps.parse::<u16>().map_err(|_| {
-                ObjectStoreError::InvalidConfig(format!("invalid port `{ps}` in `{url}`"))
-            })?
-        } else if after.is_empty() {
-            default_port
-        } else {
-            return Err(ObjectStoreError::InvalidConfig(format!(
-                "invalid authority `{authority}` in `{url}`"
-            )));
-        };
-        (h.to_owned(), p)
-    } else if let Some((h, ps)) = authority.rsplit_once(':') {
-        let p = ps.parse::<u16>().map_err(|_| {
-            ObjectStoreError::InvalidConfig(format!("invalid port `{ps}` in `{url}`"))
-        })?;
-        (h.to_owned(), p)
-    } else {
-        (authority.to_owned(), default_port)
-    };
-    if host.is_empty() || port == 0 {
-        return Err(ObjectStoreError::InvalidConfig(format!(
-            "empty host or zero port in URL `{url}`"
-        )));
-    }
-    let target = if tail.is_empty() {
-        String::from("/")
-    } else if tail.starts_with('?') {
-        format!("/{tail}")
-    } else {
-        tail.to_owned()
-    };
-    Ok(ParsedHttpUrl {
-        is_https,
-        host,
-        port,
-        authority: authority.to_owned(),
-        target,
-    })
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
-
-fn validate_outbound_headers(headers: &[(String, String)]) -> Result<(), ObjectStoreError> {
-    for (k, v) in headers {
-        if k.is_empty()
-            || !k
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(ObjectStoreError::InvalidConfig(format!(
-                "invalid HTTP request header name `{k}`"
-            )));
+fn map_http1_error(err: Http1Error) -> ObjectStoreError {
+    match err {
+        Http1Error::InvalidUrl(msg) | Http1Error::InvalidRequest(msg) => {
+            ObjectStoreError::InvalidConfig(msg)
         }
-        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return Err(ObjectStoreError::InvalidConfig(format!(
-                "HTTP request header `{k}` contains forbidden CR/LF/NUL bytes"
-            )));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChunkStep {
-    SizeLine,
-    Data(usize),
-    DataCrLf,
-    Trailers,
-}
-
-struct ChunkDecoder {
-    step: ChunkStep,
-    max_bytes: usize,
-    out: Vec<u8>,
-}
-
-impl ChunkDecoder {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            step: ChunkStep::SizeLine,
-            max_bytes,
-            out: Vec::new(),
-        }
-    }
-
-    /// Consumes as much of `raw` as possible, returning `Ok(true)` once the
-    /// final zero-length chunk and trailing CRLF/trailers have been consumed.
-    fn advance(&mut self, raw: &mut Vec<u8>) -> Result<bool, ObjectStoreError> {
-        let mut pos = 0usize;
-        let res = loop {
-            match self.step {
-                ChunkStep::SizeLine => {
-                    let Some(line_end) = find_crlf(&raw[pos..]) else {
-                        if raw.len().saturating_sub(pos) > 4096 {
-                            break Err(ObjectStoreError::CorruptData(String::from(
-                                "chunk size line too long",
-                            )));
-                        }
-                        break Ok(false);
-                    };
-                    let line = std::str::from_utf8(&raw[pos..pos + line_end]).map_err(|_| {
-                        ObjectStoreError::CorruptData(String::from("non-UTF8 chunk size"))
-                    })?;
-                    let hex = line.split(';').next().unwrap_or("").trim();
-                    if hex.is_empty() {
-                        break Err(ObjectStoreError::CorruptData(String::from(
-                            "empty chunk size",
-                        )));
-                    }
-                    let size = usize::from_str_radix(hex, 16).map_err(|_| {
-                        ObjectStoreError::CorruptData(format!("invalid chunk size `{hex}`"))
-                    })?;
-                    pos += line_end + 2;
-                    if size == 0 {
-                        self.step = ChunkStep::Trailers;
-                    } else {
-                        let projected = self.out.len().checked_add(size).ok_or_else(|| {
-                            ObjectStoreError::CorruptData(String::from("chunk size overflow"))
-                        })?;
-                        if projected > self.max_bytes {
-                            break Err(ObjectStoreError::CorruptData(format!(
-                                "chunked response exceeds max_response_bytes ({})",
-                                self.max_bytes
-                            )));
-                        }
-                        self.step = ChunkStep::Data(size);
-                    }
-                }
-                ChunkStep::Data(rem) => {
-                    let avail = raw.len().saturating_sub(pos);
-                    if avail == 0 {
-                        break Ok(false);
-                    }
-                    let take = rem.min(avail);
-                    self.out.extend_from_slice(&raw[pos..pos + take]);
-                    pos += take;
-                    if rem == take {
-                        self.step = ChunkStep::DataCrLf;
-                    } else {
-                        self.step = ChunkStep::Data(rem - take);
-                        break Ok(false);
-                    }
-                }
-                ChunkStep::DataCrLf => {
-                    if raw.len().saturating_sub(pos) < 2 {
-                        break Ok(false);
-                    }
-                    if &raw[pos..pos + 2] != b"\r\n" {
-                        break Err(ObjectStoreError::CorruptData(String::from(
-                            "missing CRLF after chunk payload",
-                        )));
-                    }
-                    pos += 2;
-                    self.step = ChunkStep::SizeLine;
-                }
-                ChunkStep::Trailers => {
-                    let rem = &raw[pos..];
-                    if rem.starts_with(b"\r\n") {
-                        pos += 2;
-                        break Ok(true);
-                    }
-                    if let Some(end) = find_header_end(rem) {
-                        pos += end;
-                        break Ok(true);
-                    }
-                    if rem.len() > s3_core::MAX_HTTP_HEADER_BYTES {
-                        break Err(ObjectStoreError::CorruptData(String::from(
-                            "chunked trailers exceeded header limit",
-                        )));
-                    }
-                    break Ok(false);
-                }
-            }
-        };
-        if pos > 0 {
-            raw.drain(..pos);
-        }
-        res
+        Http1Error::HeaderTooLarge { .. }
+        | Http1Error::BodyTooLarge { .. }
+        | Http1Error::Malformed(_) => ObjectStoreError::CorruptData(err.to_string()),
+        Http1Error::Incomplete => ObjectStoreError::Transient(String::from(
+            "unexpected EOF reading HTTP/1.1 response",
+        )),
     }
 }
 
 async fn send_on_stream<S>(
     stream: &mut S,
-    parsed: &ParsedHttpUrl,
+    parsed: &ParsedUrl,
     req: S3HttpRequest,
 ) -> Result<S3HttpResponse, ObjectStoreError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    validate_outbound_headers(&req.headers)?;
-
-    let mut head = String::with_capacity(256);
-    let _ = write!(head, "{} {} HTTP/1.1\r\n", req.method.as_str(), parsed.target);
-    let mut has_host = false;
-    let mut has_cl = false;
-    let mut has_conn = false;
-    for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("host") {
-            has_host = true;
-        } else if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
-        } else if k.eq_ignore_ascii_case("connection") {
-            has_conn = true;
-        }
-        let _ = write!(head, "{k}: {v}\r\n");
-    }
-    if !has_host {
-        let _ = write!(head, "host: {}\r\n", parsed.authority);
-    }
-    if !has_cl && (!req.body.is_empty() || matches!(req.method, HttpMethod::Put | HttpMethod::Post))
-    {
-        let _ = write!(head, "content-length: {}\r\n", req.body.len());
-    }
-    if !has_conn {
-        head.push_str("connection: close\r\n");
-    }
-    head.push_str("\r\n");
+    let head = encode_request_head(req.method.as_str(), parsed, &req.headers, req.body.len())
+        .map_err(map_http1_error)?;
 
     stream
-        .write_all(head.as_bytes())
+        .write_all(&head)
         .await
         .map_err(ObjectStoreError::from)?;
     if !req.body.is_empty() {
@@ -414,183 +176,35 @@ where
     }
     stream.flush().await.map_err(ObjectStoreError::from)?;
 
-    let mut buf = Vec::with_capacity(4096);
+    let mut decoder = Http1ResponseDecoder::new(req.method.as_str(), req.max_response_bytes)
+        .with_max_header_bytes(s3_core::MAX_HTTP_HEADER_BYTES);
     let mut tmp = [0u8; 8192];
-    let mut interim_seen = 0usize;
-
-    let (status, headers, content_length, is_chunked) = loop {
-        let header_end = loop {
-            if let Some(end) = find_header_end(&buf) {
-                break end;
-            }
-            if buf.len() > s3_core::MAX_HTTP_HEADER_BYTES {
-                return Err(ObjectStoreError::CorruptData(String::from(
-                    "HTTP response headers exceeded limit",
-                )));
-            }
-            let n = stream.read(&mut tmp).await.map_err(ObjectStoreError::from)?;
-            if n == 0 {
-                return Err(ObjectStoreError::Transient(String::from(
-                    "unexpected EOF reading HTTP response headers",
-                )));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        };
-
-        let header_str = std::str::from_utf8(&buf[..header_end - 4]).map_err(|_| {
-            ObjectStoreError::CorruptData(String::from("invalid UTF-8 in HTTP response headers"))
-        })?;
-        let mut lines = header_str.split("\r\n");
-        let status_line = lines.next().ok_or_else(|| {
-            ObjectStoreError::CorruptData(String::from("missing HTTP response status line"))
-        })?;
-        let mut status_parts = status_line.split_ascii_whitespace();
-        let version = status_parts.next().unwrap_or("");
-        if !version.starts_with("HTTP/1.") {
-            return Err(ObjectStoreError::CorruptData(format!(
-                "unsupported HTTP response version `{version}`"
-            )));
+    loop {
+        let n = stream.read(&mut tmp).await.map_err(ObjectStoreError::from)?;
+        if n == 0 {
+            let resp = decoder.finish_eof().map_err(map_http1_error)?;
+            return Ok(S3HttpResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: resp.body,
+            });
         }
-        let code_str = status_parts.next().ok_or_else(|| {
-            ObjectStoreError::CorruptData(format!("malformed HTTP status line `{status_line}`"))
-        })?;
-        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ObjectStoreError::CorruptData(format!(
-                "invalid HTTP status code `{code_str}`"
-            )));
+        if decoder.feed(&tmp[..n]).map_err(map_http1_error)? {
+            let resp = decoder.into_response().map_err(map_http1_error)?;
+            return Ok(S3HttpResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: resp.body,
+            });
         }
-        let status: u16 = code_str.parse().map_err(|_| {
-            ObjectStoreError::CorruptData(format!("malformed HTTP status line `{status_line}`"))
-        })?;
-
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        for line in lines {
-            if line.is_empty() {
-                continue;
-            }
-            let (raw_k, raw_v) = line.split_once(':').ok_or_else(|| {
-                ObjectStoreError::CorruptData(String::from("malformed HTTP response header line"))
-            })?;
-            let k = raw_k.trim().to_ascii_lowercase();
-            let v = raw_v.trim();
-            if k.is_empty() {
-                return Err(ObjectStoreError::CorruptData(String::from(
-                    "empty HTTP response header name",
-                )));
-            }
-            if k == "content-length" {
-                let parsed_cl = v.parse::<usize>().map_err(|_| {
-                    ObjectStoreError::CorruptData(format!("invalid Content-Length `{v}`"))
-                })?;
-                if let Some(prev) = content_length
-                    && prev != parsed_cl
-                {
-                    return Err(ObjectStoreError::CorruptData(String::from(
-                        "conflicting duplicate Content-Length headers",
-                    )));
-                }
-                content_length = Some(parsed_cl);
-            } else if k == "transfer-encoding" {
-                for coding in v.split(',').map(str::trim) {
-                    if coding.eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
-                    }
-                }
-            }
-            headers
-                .entry(k)
-                .and_modify(|existing| {
-                    existing.push_str(", ");
-                    existing.push_str(v);
-                })
-                .or_insert_with(|| v.to_owned());
-        }
-
-        buf.drain(..header_end);
-
-        // RFC 9110 §15.2: skip 1xx interim responses (such as 100 Continue) except 101.
-        if (100..200).contains(&status) && status != 101 {
-            interim_seen += 1;
-            if interim_seen > MAX_INTERIM_RESPONSES {
-                return Err(ObjectStoreError::CorruptData(String::from(
-                    "too many 1xx interim HTTP responses",
-                )));
-            }
-            continue;
-        }
-        break (status, headers, content_length, is_chunked);
-    };
-
-    if req.method == HttpMethod::Head || status == 204 || status == 304 || status == 101 {
-        return Ok(S3HttpResponse {
-            status,
-            headers,
-            body: Vec::new(),
-        });
     }
-
-    let body = if is_chunked {
-        let mut decoder = ChunkDecoder::new(req.max_response_bytes);
-        loop {
-            if decoder.advance(&mut buf)? {
-                break decoder.out;
-            }
-            let n = stream.read(&mut tmp).await.map_err(ObjectStoreError::from)?;
-            if n == 0 {
-                return Err(ObjectStoreError::CorruptData(String::from(
-                    "unexpected EOF inside chunked HTTP response",
-                )));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-    } else if let Some(cl) = content_length {
-        if cl > req.max_response_bytes {
-            return Err(ObjectStoreError::CorruptData(format!(
-                "response Content-Length {cl} exceeds max_response_bytes {}",
-                req.max_response_bytes
-            )));
-        }
-        while buf.len() < cl {
-            let n = stream.read(&mut tmp).await.map_err(ObjectStoreError::from)?;
-            if n == 0 {
-                return Err(ObjectStoreError::Transient(String::from(
-                    "unexpected EOF reading HTTP response body",
-                )));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        buf.truncate(cl);
-        buf
-    } else {
-        loop {
-            if buf.len() > req.max_response_bytes {
-                return Err(ObjectStoreError::CorruptData(format!(
-                    "response body exceeded max_response_bytes {}",
-                    req.max_response_bytes
-                )));
-            }
-            let n = stream.read(&mut tmp).await.map_err(ObjectStoreError::from)?;
-            if n == 0 {
-                break buf;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-    };
-
-    Ok(S3HttpResponse {
-        status,
-        headers,
-        body,
-    })
 }
 
 async fn send_once(
     client: &TokioS3HttpClient,
     req: S3HttpRequest,
 ) -> Result<S3HttpResponse, ObjectStoreError> {
-    let parsed = parse_http_url(&req.url)?;
+    let parsed = ParsedUrl::parse(&req.url).map_err(map_http1_error)?;
     let mut tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
         .await
         .map_err(ObjectStoreError::from)?;
@@ -673,7 +287,11 @@ mod tests {
     use super::*;
     use actor_core::{Codec, CodecError, StateStore, StateStoreError, StoredState};
     use actor_store_s3::{S3StoreBundle, S3StoreConfig};
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::BTreeMap,
+        fmt::Write as _,
+        sync::{Arc, Mutex},
+    };
     use tokio::net::TcpListener;
 
     #[derive(Clone, Copy)]
@@ -704,19 +322,19 @@ mod tests {
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let hdr_end = loop {
-                    if let Some(p) = find_header_end(&raw) {
-                        break p;
+                    if let Some(p) = http1_core::find_header_end(&raw) {
+                        break Some(p);
                     }
                     let n = sock.read(&mut tmp).await.unwrap();
                     if n == 0 {
-                        break 0;
+                        break None;
                     }
                     raw.extend_from_slice(&tmp[..n]);
                 };
-                if hdr_end == 0 {
+                let Some(hdr_end) = hdr_end else {
                     continue;
-                }
-                let head = std::str::from_utf8(&raw[..hdr_end - 4]).unwrap();
+                };
+                let head = std::str::from_utf8(&raw[..hdr_end]).unwrap();
                 let mut lines = head.split("\r\n");
                 let req_line = lines.next().unwrap();
                 let mut parts = req_line.split_ascii_whitespace();
@@ -732,7 +350,7 @@ mod tests {
                     .get("content-length")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
-                let mut body = raw.split_off(hdr_end);
+                let mut body = raw.split_off(hdr_end + 4);
                 while body.len() < cl {
                     let n = sock.read(&mut tmp).await.unwrap();
                     if n == 0 {

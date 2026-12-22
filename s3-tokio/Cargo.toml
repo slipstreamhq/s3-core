@@ -17,6 +17,7 @@ cloud-auth = ["s3-core/cloud-auth", "dep:cloud-auth-core"]
 
 [dependencies]
 cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, features = ["std"], optional = true }
+http1-core       = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
 rustls           = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types = { version = "1.13", optional = true }
 s3-core          = { path = "..", features = ["std"] }
