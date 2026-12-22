@@ -45,14 +45,37 @@ use actor_core::{
     ProjectionOffsetStore, ReminderRecord, ReminderStore, SnapshotRecord, SnapshotStore,
     StateStore, StateStoreError, StoredState, decode_reminders_snapshot,
     encode_reminders_snapshot,
+    wal_format::{crc32c, crc32c_update, decode_offset_file, encode_offset_file},
 };
-use s3_core::{ObjectStore, ObjectStoreError, PutCondition, crc32c};
+use s3_core::{ObjectStore, ObjectStoreError, PutCondition};
 
 const MAGIC_STATE: &[u8; 4] = b"ASS3";
 const MAGIC_EVENT: &[u8; 4] = b"ASE3";
 const MAGIC_SNAP: &[u8; 4] = b"ASN3";
-const MAGIC_OFFSET: &[u8; 4] = b"ASO3";
+const MAGIC_HEAD: &[u8; 4] = b"ASH3";
+const HEAD_KEY_NAME: &str = "_head.bin";
 const FORMAT_VERSION: u16 = 1;
+
+/// Default maximum number of entity ETags cached in memory by [`S3StateStore`].
+pub const DEFAULT_MAX_CACHED_ETAGS: usize = 4096;
+
+/// Injectable shard-local wall-clock source returning Unix epoch nanoseconds.
+pub type WallClockNs = Rc<dyn Fn() -> u64>;
+
+fn default_timestamp_ns() -> u64 {
+    #[cfg(feature = "std")]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        0
+    }
+}
 
 /// Configuration shared across [`S3StoreBundle`] and individual S3 actor stores.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +85,9 @@ pub struct S3StoreConfig {
     pub prefix: String,
     /// Maximum accepted object payload size in bytes (`16 MiB` by default).
     pub max_object_bytes: usize,
+    /// Maximum number of entity ETags cached in memory by [`S3StateStore`]
+    /// (`4096` by default; `0` disables ETag caching).
+    pub max_cached_etags: usize,
 }
 
 impl Default for S3StoreConfig {
@@ -69,6 +95,7 @@ impl Default for S3StoreConfig {
         Self {
             prefix: String::from("actors/"),
             max_object_bytes: 16 * 1024 * 1024,
+            max_cached_etags: DEFAULT_MAX_CACHED_ETAGS,
         }
     }
 }
@@ -94,6 +121,13 @@ impl S3StoreConfig {
     #[must_use]
     pub const fn with_max_object_bytes(mut self, max_bytes: usize) -> Self {
         self.max_object_bytes = max_bytes;
+        self
+    }
+
+    /// Overrides the maximum number of ETags retained in [`S3StateStore`]'s memory cache.
+    #[must_use]
+    pub const fn with_max_cached_etags(mut self, max_cached_etags: usize) -> Self {
+        self.max_cached_etags = max_cached_etags;
         self
     }
 
@@ -199,10 +233,7 @@ fn encode_state_frame(version: u64, payload: &[u8]) -> Result<Vec<u8>, S3StoreEr
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf.extend_from_slice(&version.to_le_bytes());
     buf.extend_from_slice(&payload_len.to_le_bytes());
-    let mut crc_in = Vec::with_capacity(20 + payload.len());
-    crc_in.extend_from_slice(&buf[..20]);
-    crc_in.extend_from_slice(payload);
-    let checksum = crc32c(&crc_in);
+    let checksum = crc32c_update(crc32c(&buf[..20]), payload);
     buf.extend_from_slice(&checksum.to_le_bytes());
     buf.extend_from_slice(payload);
     Ok(buf)
@@ -235,10 +266,7 @@ fn decode_state_frame(bytes: &[u8], max_bytes: usize) -> Result<(u64, &[u8]), S3
         )));
     }
     let payload = &bytes[24..];
-    let mut crc_in = Vec::with_capacity(20 + payload.len());
-    crc_in.extend_from_slice(&bytes[..20]);
-    crc_in.extend_from_slice(payload);
-    let computed = crc32c(&crc_in);
+    let computed = crc32c_update(crc32c(&bytes[..20]), payload);
     if computed != stored_crc {
         return Err(S3StoreError::CorruptData(format!(
             "state frame CRC32C mismatch (stored={stored_crc:#010x}, computed={computed:#010x})"
@@ -271,10 +299,7 @@ fn encode_seq_frame(
     buf.extend_from_slice(&seq_nr.to_le_bytes());
     buf.extend_from_slice(&timestamp_ns.to_le_bytes());
     buf.extend_from_slice(&payload_len.to_le_bytes());
-    let mut crc_in = Vec::with_capacity(28 + payload.len());
-    crc_in.extend_from_slice(&buf[..28]);
-    crc_in.extend_from_slice(payload);
-    let checksum = crc32c(&crc_in);
+    let checksum = crc32c_update(crc32c(&buf[..28]), payload);
     buf.extend_from_slice(&checksum.to_le_bytes());
     buf.extend_from_slice(payload);
     Ok(buf)
@@ -314,16 +339,54 @@ fn decode_seq_frame<'a>(
         )));
     }
     let payload = &bytes[32..];
-    let mut crc_in = Vec::with_capacity(28 + payload.len());
-    crc_in.extend_from_slice(&bytes[..28]);
-    crc_in.extend_from_slice(payload);
-    let computed = crc32c(&crc_in);
+    let computed = crc32c_update(crc32c(&bytes[..28]), payload);
     if computed != stored_crc {
         return Err(JournalError::CorruptData(format!(
             "frame CRC32C mismatch (stored={stored_crc:#010x}, computed={computed:#010x})"
         )));
     }
     Ok((seq_nr, timestamp_ns, payload))
+}
+
+// Journal head sequence watermark frame layout (20 bytes):
+//   [0..4]   magic "ASH3"
+//   [4..6]   format_version (u16 LE = 1)
+//   [6..8]   reserved (u16 LE = 0)
+//   [8..16]  head_seq (u64 LE)
+//   [16..20] crc32c over [0..16]
+fn encode_head_frame(head_seq: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(20);
+    buf.extend_from_slice(MAGIC_HEAD);
+    buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&head_seq.to_le_bytes());
+    let checksum = crc32c(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_head_frame(bytes: &[u8]) -> Result<u64, JournalError> {
+    if bytes.len() != 20 || &bytes[0..4] != MAGIC_HEAD {
+        return Err(JournalError::CorruptData(String::from(
+            "invalid S3 journal head watermark frame",
+        )));
+    }
+    let fmt_ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if fmt_ver != FORMAT_VERSION {
+        return Err(JournalError::CorruptData(format!(
+            "unsupported journal head watermark version {fmt_ver}"
+        )));
+    }
+    let stored_crc = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let computed = crc32c(&bytes[..16]);
+    if computed != stored_crc {
+        return Err(JournalError::CorruptData(format!(
+            "journal head watermark CRC32C mismatch (stored={stored_crc:#010x}, computed={computed:#010x})"
+        )));
+    }
+    Ok(u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]))
 }
 
 fn parse_padded_seq_from_key(key: &str) -> Option<u64> {
@@ -404,6 +467,20 @@ where
         Ok(self.config.key("state", &suffix))
     }
 
+    fn cache_etag(&self, key: String, version: u64, etag: String) {
+        let cap = self.config.max_cached_etags;
+        if cap == 0 {
+            return;
+        }
+        let mut cache = self.etag_cache.borrow_mut();
+        if !cache.contains_key(&key) {
+            while cache.len() >= cap {
+                let _ = cache.pop_first();
+            }
+        }
+        cache.insert(key, (version, etag));
+    }
+
     async fn fetch_current_version_and_etag(
         &self,
         key: &str,
@@ -411,9 +488,7 @@ where
         match self.store.get(key).await {
             Ok(obj) => {
                 let (ver, _) = decode_state_frame(&obj.bytes, self.config.max_object_bytes)?;
-                self.etag_cache
-                    .borrow_mut()
-                    .insert(String::from(key), (ver, obj.etag.clone()));
+                self.cache_etag(String::from(key), ver, obj.etag.clone());
                 Ok(Some((ver, obj.etag)))
             }
             Err(ObjectStoreError::NotFound(_)) => {
@@ -460,9 +535,7 @@ where
                     .state_codec
                     .decode(payload)
                     .map_err(|e| StateStoreError::Backend(S3StoreError::Codec(e)))?;
-                self.etag_cache
-                    .borrow_mut()
-                    .insert(key, (version, obj.etag));
+                self.cache_etag(key, version, obj.etag);
                 Ok(Some(StoredState::new(state, version)))
             }
             Err(ObjectStoreError::NotFound(_)) => {
@@ -492,7 +565,7 @@ where
                     .map_err(StateStoreError::Backend)?;
                 match self.store.put(&key, frame, PutCondition::IfNotExists).await {
                     Ok(meta) => {
-                        self.etag_cache.borrow_mut().insert(key, (next_ver, meta.etag));
+                        self.cache_etag(key, next_ver, meta.etag);
                         Ok(next_ver)
                     }
                     Err(ObjectStoreError::PreconditionFailed { .. }) => {
@@ -542,7 +615,7 @@ where
                     .await
                 {
                     Ok(meta) => {
-                        self.etag_cache.borrow_mut().insert(key, (next_ver, meta.etag));
+                        self.cache_etag(key, next_ver, meta.etag);
                         Ok(next_ver)
                     }
                     Err(ObjectStoreError::PreconditionFailed { .. }) => {
@@ -600,11 +673,13 @@ where
 
 /// S3-backed [`actor_core::EventJournal`] storing per-event CRC32C-verified
 /// objects under `<prefix>journal/<persistence_id>/<seq_nr:020>.bin` with
-/// `If-None-Match: *` optimistic sequence fencing.
+/// `If-None-Match: *` optimistic sequence fencing and a durable `_head.bin`
+/// sequence watermark preserving monotonicity across full event compaction.
 pub struct S3EventJournal<O, E, C> {
     store: Rc<O>,
     config: S3StoreConfig,
     codec: C,
+    clock: Option<WallClockNs>,
     _marker: PhantomData<fn(&E)>,
 }
 
@@ -614,6 +689,7 @@ impl<O, E, C: Clone> Clone for S3EventJournal<O, E, C> {
             store: Rc::clone(&self.store),
             config: self.config.clone(),
             codec: self.codec.clone(),
+            clock: self.clock.clone(),
             _marker: PhantomData,
         }
     }
@@ -634,7 +710,22 @@ impl<O: ObjectStore, E, C: Codec<E>> S3EventJournal<O, E, C> {
             store,
             config,
             codec,
+            clock: None,
             _marker: PhantomData,
+        }
+    }
+
+    /// Attaches a custom nanosecond wall clock for persisted [`EventEnvelope::timestamp_ns`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClockNs) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now_ns(&self) -> u64 {
+        match &self.clock {
+            Some(c) => (c)(),
+            None => default_timestamp_ns(),
         }
     }
 
@@ -647,20 +738,82 @@ impl<O: ObjectStore, E, C: Codec<E>> S3EventJournal<O, E, C> {
         format!("{}{seq_nr:020}.bin", self.entity_prefix(id))
     }
 
+    fn head_key(&self, id: &PersistenceId) -> String {
+        format!("{}{HEAD_KEY_NAME}", self.entity_prefix(id))
+    }
+
+    async fn load_head_watermark(
+        &self,
+        id: &PersistenceId,
+    ) -> Result<Option<(u64, String)>, JournalError> {
+        let key = self.head_key(id);
+        match self.store.get(&key).await {
+            Ok(obj) => {
+                let seq = decode_head_frame(&obj.bytes)?;
+                Ok(Some((seq, obj.etag)))
+            }
+            Err(ObjectStoreError::NotFound(_)) => Ok(None),
+            Err(err) => Err(map_journal_err(err)),
+        }
+    }
+
+    /// Atomically advances `_head.bin` to at least `min_head` via conditional
+    /// PUT so concurrent deletions never move the watermark backwards.
+    async fn advance_head_watermark(
+        &self,
+        id: &PersistenceId,
+        min_head: u64,
+    ) -> Result<(), JournalError> {
+        if min_head == 0 {
+            return Ok(());
+        }
+        let key = self.head_key(id);
+        for _ in 0..4 {
+            let existing = self.load_head_watermark(id).await?;
+            let (target, cond) = match existing {
+                Some((cur, _)) if cur >= min_head => return Ok(()),
+                Some((_, etag)) => (min_head, PutCondition::IfMatch(etag)),
+                None => (min_head, PutCondition::IfNotExists),
+            };
+            let frame = encode_head_frame(target);
+            match self.store.put(&key, frame, cond).await {
+                Ok(_) => return Ok(()),
+                Err(ObjectStoreError::PreconditionFailed { .. }) => continue,
+                Err(err) => return Err(map_journal_err(err)),
+            }
+        }
+        // Final check in case a concurrent compactor already advanced past min_head.
+        if let Some((cur, _)) = self.load_head_watermark(id).await?
+            && cur >= min_head
+        {
+            return Ok(());
+        }
+        Err(JournalError::Io(String::from(
+            "failed to advance S3 journal head watermark after CAS retries",
+        )))
+    }
+
     async fn highest_seq(&self, id: &PersistenceId) -> Result<u64, JournalError> {
         let prefix = self.entity_prefix(id);
+        let head_key = format!("{prefix}{HEAD_KEY_NAME}");
         let metas = self
             .store
             .list_prefix(&prefix)
             .await
             .map_err(map_journal_err)?;
         let mut max_seq = 0u64;
+        let mut has_head = false;
         for m in metas {
-            if let Some(seq) = parse_padded_seq_from_key(&m.key)
+            if m.key == head_key {
+                has_head = true;
+            } else if let Some(seq) = parse_padded_seq_from_key(&m.key)
                 && seq > max_seq
             {
                 max_seq = seq;
             }
+        }
+        if has_head && let Some((head_seq, _)) = self.load_head_watermark(id).await? {
+            max_seq = max_seq.max(head_seq);
         }
         Ok(max_seq)
     }
@@ -741,7 +894,8 @@ where
             })?;
             let mut payload = Vec::new();
             self.codec.encode(ev, &mut payload)?;
-            let frame = encode_seq_frame(MAGIC_EVENT, seq, 0, &payload)?;
+            let ts = self.now_ns();
+            let frame = encode_seq_frame(MAGIC_EVENT, seq, ts, &payload)?;
             let key = self.event_key(id, seq);
             match self.store.put(&key, frame, PutCondition::IfNotExists).await {
                 Ok(_) => {}
@@ -770,12 +924,26 @@ where
             .list_prefix(&prefix)
             .await
             .map_err(map_journal_err)?;
+        let mut to_delete = Vec::new();
+        let mut max_deleted_seq = 0u64;
         for m in metas {
             if let Some(seq) = parse_padded_seq_from_key(&m.key)
                 && seq <= to_seq_nr
             {
-                self.store.delete(&m.key).await.map_err(map_journal_err)?;
+                if seq > max_deleted_seq {
+                    max_deleted_seq = seq;
+                }
+                to_delete.push(m.key);
             }
+        }
+        if to_delete.is_empty() {
+            return Ok(());
+        }
+        // Persist monotonic head watermark BEFORE deleting event objects so a
+        // crash mid-compaction or deleting every event never resets highest_seq.
+        self.advance_head_watermark(id, max_deleted_seq).await?;
+        for key in to_delete {
+            self.store.delete(&key).await.map_err(map_journal_err)?;
         }
         Ok(())
     }
@@ -791,6 +959,7 @@ pub struct S3SnapshotStore<O, S, C> {
     store: Rc<O>,
     config: S3StoreConfig,
     codec: C,
+    clock: Option<WallClockNs>,
     _marker: PhantomData<fn(&S)>,
 }
 
@@ -800,6 +969,7 @@ impl<O, S, C: Clone> Clone for S3SnapshotStore<O, S, C> {
             store: Rc::clone(&self.store),
             config: self.config.clone(),
             codec: self.codec.clone(),
+            clock: self.clock.clone(),
             _marker: PhantomData,
         }
     }
@@ -820,7 +990,22 @@ impl<O: ObjectStore, S, C: Codec<S>> S3SnapshotStore<O, S, C> {
             store,
             config,
             codec,
+            clock: None,
             _marker: PhantomData,
+        }
+    }
+
+    /// Attaches a custom nanosecond wall clock for persisted [`SnapshotRecord::timestamp_ns`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClockNs) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now_ns(&self) -> u64 {
+        match &self.clock {
+            Some(c) => (c)(),
+            None => default_timestamp_ns(),
         }
     }
 
@@ -870,7 +1055,8 @@ where
     ) -> Result<(), JournalError> {
         let mut payload = Vec::new();
         self.codec.encode(state, &mut payload)?;
-        let frame = encode_seq_frame(MAGIC_SNAP, seq_nr, 0, &payload)?;
+        let ts = self.now_ns();
+        let frame = encode_seq_frame(MAGIC_SNAP, seq_nr, ts, &payload)?;
         let key = format!("{}{seq_nr:020}.bin", self.entity_prefix(id));
         self.store
             .put(&key, frame, PutCondition::Overwrite)
@@ -928,42 +1114,8 @@ impl<O: ObjectStore> ProjectionOffsetStore for S3OffsetStore<O> {
         let key = self.key(projection_name);
         match self.store.get(&key).await {
             Ok(obj) => {
-                if obj.bytes.len() != 24 || &obj.bytes[0..4] != MAGIC_OFFSET {
-                    return Err(JournalError::CorruptData(String::from(
-                        "invalid S3 offset object",
-                    )));
-                }
-                let stored_crc = u32::from_le_bytes([
-                    obj.bytes[20],
-                    obj.bytes[21],
-                    obj.bytes[22],
-                    obj.bytes[23],
-                ]);
-                if crc32c(&obj.bytes[0..20]) != stored_crc {
-                    return Err(JournalError::CorruptData(String::from(
-                        "S3 offset object CRC32C mismatch",
-                    )));
-                }
-                let seg = u64::from_le_bytes([
-                    obj.bytes[4],
-                    obj.bytes[5],
-                    obj.bytes[6],
-                    obj.bytes[7],
-                    obj.bytes[8],
-                    obj.bytes[9],
-                    obj.bytes[10],
-                    obj.bytes[11],
-                ]);
-                let pos = u64::from_le_bytes([
-                    obj.bytes[12],
-                    obj.bytes[13],
-                    obj.bytes[14],
-                    obj.bytes[15],
-                    obj.bytes[16],
-                    obj.bytes[17],
-                    obj.bytes[18],
-                    obj.bytes[19],
-                ]);
+                let (seg, pos) = decode_offset_file(&obj.bytes)
+                    .map_err(|e| JournalError::CorruptData(format!("invalid S3 offset object: {e}")))?;
                 Ok(Some(ProjectionOffset::new(seg, pos)))
             }
             Err(ObjectStoreError::NotFound(_)) => Ok(None),
@@ -976,12 +1128,7 @@ impl<O: ObjectStore> ProjectionOffsetStore for S3OffsetStore<O> {
         projection_name: &str,
         offset: ProjectionOffset,
     ) -> Result<(), JournalError> {
-        let mut buf = Vec::with_capacity(24);
-        buf.extend_from_slice(MAGIC_OFFSET);
-        buf.extend_from_slice(&offset.segment_id.to_le_bytes());
-        buf.extend_from_slice(&offset.position.to_le_bytes());
-        let checksum = crc32c(&buf);
-        buf.extend_from_slice(&checksum.to_le_bytes());
+        let buf = encode_offset_file(offset.segment_id, offset.position).to_vec();
         let key = self.key(projection_name);
         self.store
             .put(&key, buf, PutCondition::Overwrite)
@@ -1085,6 +1232,7 @@ impl<O: ObjectStore> ReminderStore for S3ReminderStore<O> {
 pub struct S3StoreBundle<O> {
     store: Rc<O>,
     config: S3StoreConfig,
+    clock: Option<WallClockNs>,
 }
 
 impl<O> Clone for S3StoreBundle<O> {
@@ -1092,6 +1240,7 @@ impl<O> Clone for S3StoreBundle<O> {
         Self {
             store: Rc::clone(&self.store),
             config: self.config.clone(),
+            clock: self.clock.clone(),
         }
     }
 }
@@ -1111,12 +1260,24 @@ impl<O: ObjectStore> S3StoreBundle<O> {
         Self {
             store: Rc::new(store),
             config,
+            clock: None,
         }
     }
 
     /// Creates a new [`S3StoreBundle`] from a shared [`Rc<O>`].
     pub fn from_rc(store: Rc<O>, config: S3StoreConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            clock: None,
+        }
+    }
+
+    /// Attaches a shared nanosecond wall clock propagated to [`Self::journal`] and [`Self::snapshots`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClockNs) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Borrows the underlying [`ObjectStore`].
@@ -1156,12 +1317,20 @@ impl<O: ObjectStore> S3StoreBundle<O> {
 
     /// Builds an [`S3EventJournal`].
     pub fn journal<E, C: Codec<E>>(&self, codec: C) -> S3EventJournal<O, E, C> {
-        S3EventJournal::new(Rc::clone(&self.store), self.config.clone(), codec)
+        let j = S3EventJournal::new(Rc::clone(&self.store), self.config.clone(), codec);
+        match &self.clock {
+            Some(c) => j.with_clock(Rc::clone(c)),
+            None => j,
+        }
     }
 
     /// Builds an [`S3SnapshotStore`].
     pub fn snapshots<S, C: Codec<S>>(&self, codec: C) -> S3SnapshotStore<O, S, C> {
-        S3SnapshotStore::new(Rc::clone(&self.store), self.config.clone(), codec)
+        let s = S3SnapshotStore::new(Rc::clone(&self.store), self.config.clone(), codec);
+        match &self.clock {
+            Some(c) => s.with_clock(Rc::clone(c)),
+            None => s,
+        }
     }
 
     /// Builds an [`S3OffsetStore`].
@@ -1178,8 +1347,8 @@ impl<O: ObjectStore> S3StoreBundle<O> {
 /// Commonly used types for `actor-store-s3`.
 pub mod prelude {
     pub use crate::{
-        S3EventJournal, S3OffsetStore, S3ReminderStore, S3SnapshotStore, S3StateStore,
-        S3StoreBundle, S3StoreConfig, S3StoreError,
+        DEFAULT_MAX_CACHED_ETAGS, S3EventJournal, S3OffsetStore, S3ReminderStore, S3SnapshotStore,
+        S3StateStore, S3StoreBundle, S3StoreConfig, S3StoreError, WallClockNs,
     };
 }
 
@@ -1364,6 +1533,143 @@ mod tests {
             assert!(reminders.remove(b"wallet:bob", "monthly-fee").await.unwrap());
             assert!(!reminders.remove(b"wallet:bob", "monthly-fee").await.unwrap());
             assert!(reminders.load_all().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn delete_events_to_all_preserves_monotonic_sequence_watermark() {
+        let bucket = InMemoryObjectStore::new();
+        let clock: WallClockNs = Rc::new(|| 1_760_000_000_000_000_123u64);
+        let bundle = S3StoreBundle::new(bucket, S3StoreConfig::new("wm")).with_clock(clock);
+        let journal = bundle.journal::<String, _>(Utf8Codec);
+        let snaps = bundle.snapshots::<String, _>(Utf8Codec);
+        let pid = PersistenceId::of("order", "42");
+
+        block_on_ready(async {
+            // Deleting on an empty entity is a no-op and does not fabricate a watermark.
+            journal.delete_events_to(&pid, 50).await.unwrap();
+            let seq = journal
+                .append_events(
+                    &pid,
+                    0,
+                    &[String::from("e1"), String::from("e2"), String::from("e3")],
+                )
+                .await
+                .unwrap();
+            assert_eq!(seq, 3);
+
+            let loaded = journal.load_events(&pid, 1).await.unwrap();
+            assert_eq!(loaded[0].timestamp_ns, 1_760_000_000_000_000_123u64);
+
+            snaps
+                .save_snapshot(&pid, 3, &String::from("snap3"))
+                .await
+                .unwrap();
+            assert_eq!(
+                snaps.load_latest(&pid).await.unwrap().unwrap().timestamp_ns,
+                1_760_000_000_000_000_123u64
+            );
+
+            // Prune ALL persisted events — highest_seq MUST remain 3!
+            journal.delete_events_to(&pid, 3).await.unwrap();
+            assert!(journal.load_events(&pid, 1).await.unwrap().is_empty());
+
+            // Stale writer attempting expected_seq=0 MUST fail with SequenceConflict(actual=3).
+            let stale = journal
+                .append_events(&pid, 0, &[String::from("stale")])
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                stale,
+                JournalError::SequenceConflict {
+                    expected: 0,
+                    actual: 3,
+                    ..
+                }
+            ));
+
+            // Appending from expected_seq=3 MUST succeed and assign seq=4.
+            let next = journal
+                .append_events(&pid, 3, &[String::from("e4")])
+                .await
+                .unwrap();
+            assert_eq!(next, 4);
+            let after = journal.load_events(&pid, 1).await.unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].seq_nr, 4);
+            assert_eq!(after[0].event, "e4");
+
+            // Deleting up to a seq larger than highest_seq clamps watermark to 4 (not 999!).
+            journal.delete_events_to(&pid, 999).await.unwrap();
+            let next2 = journal
+                .append_events(&pid, 4, &[String::from("e5")])
+                .await
+                .unwrap();
+            assert_eq!(next2, 5);
+        });
+    }
+
+    #[test]
+    fn state_store_etag_cache_is_bounded_and_preserves_cas() {
+        let bucket = InMemoryObjectStore::new();
+        let cfg = S3StoreConfig::new("bounded").with_max_cached_etags(2);
+        let bundle = S3StoreBundle::new(bucket, cfg);
+        let store = bundle.state_store_with_codec::<String, String, _>(Utf8Codec);
+
+        block_on_ready(async {
+            for i in 0..5u32 {
+                let id = format!("k{i}");
+                store.save(&id, &format!("v{i}"), None).await.unwrap();
+                assert!(store.etag_cache.borrow().len() <= 2);
+            }
+            // Evicted key k0 still updates cleanly with optimistic CAS (fetches current ETag).
+            let v2 = store
+                .save(&String::from("k0"), &String::from("v0-new"), Some(1))
+                .await
+                .unwrap();
+            assert_eq!(v2, 2);
+            assert!(store.etag_cache.borrow().len() <= 2);
+        });
+    }
+
+    #[cfg(feature = "serde-json")]
+    #[test]
+    fn serde_json_codec_forwarding_works() {
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct Item {
+            qty: u32,
+        }
+        let bucket = InMemoryObjectStore::new();
+        let bundle = S3StoreBundle::new(bucket, S3StoreConfig::new("json"));
+        let store = bundle.state_store::<String, Item, _, _>(Utf8Codec, actor_core::JsonCodec::new());
+        block_on_ready(async {
+            let id = String::from("sku-1");
+            assert_eq!(store.save(&id, &Item { qty: 7 }, None).await.unwrap(), 1);
+            assert_eq!(
+                store.load(&id).await.unwrap(),
+                Some(StoredState::new(Item { qty: 7 }, 1))
+            );
+        });
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn postcard_codec_forwarding_works() {
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct Item {
+            qty: u32,
+        }
+        let bucket = InMemoryObjectStore::new();
+        let bundle = S3StoreBundle::new(bucket, S3StoreConfig::new("pc"));
+        let store =
+            bundle.state_store::<String, Item, _, _>(Utf8Codec, actor_core::PostcardCodec::new());
+        block_on_ready(async {
+            let id = String::from("sku-2");
+            assert_eq!(store.save(&id, &Item { qty: 9 }, None).await.unwrap(), 1);
+            assert_eq!(
+                store.load(&id).await.unwrap(),
+                Some(StoredState::new(Item { qty: 9 }, 1))
+            );
         });
     }
 }

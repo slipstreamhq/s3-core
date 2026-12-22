@@ -11,12 +11,15 @@ keywords     = ["actors", "s3", "object-store", "persistence", "no-std"]
 categories   = ["asynchronous", "concurrency", "database", "no-std"]
 
 [features]
-default = ["std"]
-std     = ["actor-core/std", "s3-core/std"]
+default    = ["std"]
+postcard   = ["actor-core/postcard"]
+serde-json = ["actor-core/serde-json"]
+std        = ["actor-core/std", "s3-core/std"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", default-features = false }
 s3-core    = { path = "..", default-features = false }
 
 [dev-dependencies]
 futures-lite = "2"
+serde        = { version = "1", default-features = false, features = ["alloc", "derive"] }

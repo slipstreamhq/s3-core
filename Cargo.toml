@@ -16,11 +16,13 @@ keywords     = ["s3", "object-store", "aws", "sans-io", "no-std"]
 categories   = ["asynchronous", "network-programming", "no-std", "web-programming::http-client"]
 
 [features]
-default = ["std"]
-http    = ["dep:http"]
-std     = ["http", "cloud-auth-sigv4/std", "sha2/std", "zeroize/std"]
+default    = ["std"]
+cloud-auth = ["dep:cloud-auth-core"]
+http       = ["dep:http"]
+std        = ["http", "cloud-auth-sigv4/std", "cloud-auth-core?/std", "sha2/std", "zeroize/std"]
 
 [dependencies]
+cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, optional = true }
 cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false }
 http             = { version = "1", optional = true }
 sha2             = { version = "0.10", default-features = false }

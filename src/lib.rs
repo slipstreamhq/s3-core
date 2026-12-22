@@ -22,6 +22,8 @@ pub mod sigv4 {
 }
 
 pub mod client;
+#[cfg(feature = "cloud-auth")]
+pub mod cloud_auth;
 pub mod error;
 pub mod store;
 pub mod xml;
@@ -91,13 +93,21 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-/// Pure-Rust table-driven Castagnoli CRC32C checksum (RFC 3720 polynomial `0x82F63B78`).
+/// Incrementally updates a Castagnoli CRC32C checksum (RFC 3720 polynomial `0x82F63B78`).
+///
+/// Pass `current = 0` for the first chunk; `crc32c_update(crc32c(a), b) == crc32c(a || b)`.
 #[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
+pub fn crc32c_update(current: u32, data: &[u8]) -> u32 {
+    let mut crc = !current;
     for &b in data {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
     !crc
+}
+
+/// Pure-Rust table-driven Castagnoli CRC32C checksum (RFC 3720 polynomial `0x82F63B78`).
+#[inline]
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
 }
