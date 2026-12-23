@@ -18,7 +18,7 @@ serde-json = ["actor-core/serde-json"]
 std        = ["actor-core/std", "s3-core/std"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "ec3ac78", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "d401817", default-features = false }
 s3-core    = { path = "..", version = "0.2.0", default-features = false }
 
 [dev-dependencies]
