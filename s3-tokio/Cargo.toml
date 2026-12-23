@@ -17,7 +17,7 @@ tls        = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:web
 cloud-auth = ["s3-core/cloud-auth", "dep:cloud-auth-core"]
 
 [dependencies]
-cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, features = ["std"], optional = true }
+cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "41bb857", default-features = false, features = ["std"], optional = true }
 http1-core       = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
 rustls           = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types = { version = "1.13", optional = true }
@@ -27,7 +27,7 @@ tokio-rustls     = { version = "0.26", default-features = false, features = ["ri
 webpki-roots     = { version = "1", optional = true }
 
 [dev-dependencies]
-actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "62fde16", features = ["std"] }
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "2a1ab97", features = ["std"] }
 actor-store-s3 = { path = "../actor-store-s3", features = ["std"] }
 rcgen          = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio          = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

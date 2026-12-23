@@ -22,8 +22,8 @@ http       = ["dep:http"]
 std        = ["http", "cloud-auth-sigv4/std", "cloud-auth-core?/std", "sha2/std", "zeroize/std"]
 
 [dependencies]
-cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, optional = true }
-cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false }
+cloud-auth-core  = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "41bb857", default-features = false, optional = true }
+cloud-auth-sigv4 = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "41bb857", default-features = false }
 http             = { version = "1", optional = true }
 sha2             = { version = "0.10", default-features = false }
 spin             = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
